@@ -1,9 +1,6 @@
 name: Build Windows launcher
 
 on:
-  push:
-    branches: [main, "ci/**"]
-    tags: ["v*"]
   workflow_dispatch:
     inputs:
       test_channel:
@@ -97,7 +94,7 @@ jobs:
           if-no-files-found: error
 
       - name: Package zip and publish GitHub Release
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_release }}
+        if: ${{ inputs.publish_release }}
         shell: python
         env:
           GH_TOKEN: ${{ github.token }}
