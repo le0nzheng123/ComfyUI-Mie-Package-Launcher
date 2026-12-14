@@ -1,0 +1,154 @@
+name: Build Windows launcher
+
+on:
+  push:
+    branches: [main, "ci/**"]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      test_channel:
+        description: "构建测试通道 (--test)"
+        type: boolean
+        default: false
+      publish_release:
+        description: "构建完成后直接发布到 GitHub Release"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Nuitka + Enigma (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 90
+
+    # windows-latest 是英文 locale，Python 默认 stdout 用 cp1252，
+    # build.py 打印中文会直接 UnicodeEncodeError（作者的中文 Windows 是 cp936 所以没暴露）。
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Show toolchain
+        shell: pwsh
+        run: |
+          python --version
+          python -m pip --version
+
+      # requirements.txt 里还写着 pyinstaller，但实际构建走 Nuitka，
+      # 所以这里显式列出构建真正需要的依赖。
+      - name: Install Python deps
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "nuitka" "PyQt5>=5.15.0" "PyYAML>=6.0" "psutil>=5.9.0" "cryptography>=41.0.0"
+          python -m nuitka --version
+
+      # Enigma Virtual Box 是 freeware，但不在 winget / choco 里，只能从官网拉安装包。
+      # 固定 sha256，避免上游换包导致构建产物被悄悄替换。
+      - name: Install Enigma Virtual Box
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $url  = "https://enigmaprotector.com/assets/files/enigmavb.exe"
+          $exe  = Join-Path $env:RUNNER_TEMP "enigmavb.exe"
+          $sha  = "ab743f5e3dd927a288e126bbb053d367f270592e89378c9a06b7f3b15fa1ee35"
+          Invoke-WebRequest -Uri $url -OutFile $exe
+          $got = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          if ($got -ne $sha) { throw "EVB installer sha256 mismatch: $got" }
+          Write-Host "downloaded EVB installer, sha256 ok"
+          Start-Process -FilePath $exe -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/SP-" -Wait
+          $console = "C:\Program Files (x86)\Enigma Virtual Box\enigmavbconsole.exe"
+          if (-not (Test-Path $console)) {
+            Write-Host "enigmavbconsole.exe not at default path, searching..."
+            Get-ChildItem -Path "C:\Program Files","C:\Program Files (x86)" -Filter "enigmavb*.exe" -Recurse -ErrorAction SilentlyContinue |
+              Select-Object -ExpandProperty FullName
+            throw "enigmavbconsole.exe not found"
+          }
+          Write-Host "EVB console: $console"
+          "EVB_CONSOLE=$console" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build
+        shell: pwsh
+        run: |
+          $args = @("--enigma-path", $env:EVB_CONSOLE)
+          if ("${{ inputs.test_channel }}" -eq "true") { $args += "--test" }
+          python build.py @args
+
+      - name: List release output
+        shell: pwsh
+        run: |
+          Get-ChildItem -Recurse release |
+            Select-Object FullName, @{n = "MB"; e = { [math]::Round($_.Length / 1MB, 1) } } |
+            Format-Table -AutoSize
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: comfyui-launcher-windows
+          path: release/**
+          if-no-files-found: error
+
+      - name: Package zip and publish GitHub Release
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_release }}
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import os
+          import re
+          import subprocess
+          import sys
+          import zipfile
+
+          release_dir = os.path.abspath("release")
+          subdirs = [
+              os.path.join(release_dir, d)
+              for d in sorted(os.listdir(release_dir))
+              if os.path.isdir(os.path.join(release_dir, d)) and d.startswith("ComfyUI启动器_v")
+          ]
+          if not subdirs:
+              sys.exit("No release subdir found under release/")
+          subdir_path = subdirs[-1]
+          subdir_name = os.path.basename(subdir_path)
+
+          m = re.search(r"_v(\d+(?:\.\d+)*)_\d{8}_\d{4}(_test)?$", subdir_name)
+          if not m:
+              sys.exit(f"Cannot extract version from {subdir_name}")
+          version = f"v{m.group(1)}"
+          is_test = bool(m.group(2))
+
+          zip_path = os.path.join(release_dir, f"{subdir_name}.zip")
+          with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+              for root, _dirs, files in os.walk(subdir_path):
+                  for f in sorted(files):
+                      full = os.path.join(root, f)
+                      zf.write(full, os.path.relpath(full, release_dir))
+          print(f"Packed {zip_path} ({os.path.getsize(zip_path) / (1024 * 1024):.1f} MB)")
+
+          check = subprocess.run(["gh", "release", "view", version], capture_output=True)
+          if check.returncode == 0:
+              print(f"Release {version} already exists; uploading asset with --clobber")
+              subprocess.run(["gh", "release", "upload", version, zip_path, "--clobber"], check=True)
+          else:
+              sha = os.environ.get("GITHUB_SHA", "")
+              ref_name = os.environ.get("GITHUB_REF_NAME", "")
+              notes = f"ComfyUI启动器 {version}（通过 GitHub Actions 从 {ref_name}@{sha[:7]} 自动构建发布）。"
+              cmd = [
+                  "gh", "release", "create", version, zip_path,
+                  "--target", sha,
+                  "--title", version,
+                  "--notes", notes,
+              ]
+              if is_test:
+                  cmd.append("--prerelease")
+              else:
+                  cmd.append("--latest")
+              subprocess.run(cmd, check=True)
