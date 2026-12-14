@@ -3,6 +3,10 @@ name: Build Windows launcher
 on:
   workflow_dispatch:
     inputs:
+      ref:
+        description: "要构建的分支或标签（默认 main）"
+        type: string
+        default: "main"
       test_channel:
         description: "构建测试通道 (--test)"
         type: boolean
@@ -29,6 +33,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
 
       - uses: actions/setup-python@v5
         with:
@@ -98,6 +104,7 @@ jobs:
         shell: python
         env:
           GH_TOKEN: ${{ github.token }}
+          TARGET_REF: ${{ inputs.ref }}
         run: |
           import os
           import re
@@ -130,14 +137,15 @@ jobs:
                       zf.write(full, os.path.relpath(full, release_dir))
           print(f"Packed {zip_path} ({os.path.getsize(zip_path) / (1024 * 1024):.1f} MB)")
 
+          sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          target_ref = os.environ.get("TARGET_REF", "main")
+
           check = subprocess.run(["gh", "release", "view", version], capture_output=True)
           if check.returncode == 0:
               print(f"Release {version} already exists; uploading asset with --clobber")
               subprocess.run(["gh", "release", "upload", version, zip_path, "--clobber"], check=True)
           else:
-              sha = os.environ.get("GITHUB_SHA", "")
-              ref_name = os.environ.get("GITHUB_REF_NAME", "")
-              notes = f"ComfyUI启动器 {version}（通过 GitHub Actions 从 {ref_name}@{sha[:7]} 自动构建发布）。"
+              notes = f"ComfyUI启动器 {version}（通过 GitHub Actions 从 {target_ref}@{sha[:7]} 构建发布）。"
               cmd = [
                   "gh", "release", "create", version, zip_path,
                   "--target", sha,
